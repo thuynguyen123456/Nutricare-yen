@@ -28,3 +28,13 @@ C:\Users\T14\Project\Thuy Project\Nutricare-yen\obj\Release\NutricareQRcode.cspr
 C:\Users\T14\Project\Thuy Project\Nutricare-yen\obj\Release\NutricareQRcode.csproj.CoreCompileInputs.cache
 C:\Users\T14\Project\Thuy Project\Nutricare-yen\obj\Release\NutricareQRcode.exe
 C:\Users\T14\Project\Thuy Project\Nutricare-yen\obj\Release\NutricareQRcode.pdb
+C:\Project\Template\Nutricare-yen\bin\Release\NutricareQRcode.exe.config
+C:\Project\Template\Nutricare-yen\bin\Release\NutricareQRcode.exe
+C:\Project\Template\Nutricare-yen\bin\Release\NutricareQRcode.pdb
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.csproj.AssemblyReference.cache
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.Form1.resources
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.Properties.Resources.resources
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.csproj.GenerateResource.cache
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.csproj.CoreCompileInputs.cache
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.exe
+C:\Project\Template\Nutricare-yen\obj\Release\NutricareQRcode.pdb

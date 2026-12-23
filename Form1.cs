@@ -97,13 +97,21 @@ namespace NutricareQRcode
 
             cartonPrinterPort = new SerialPort();
 
+            DebugLog.DeleteOldFiles();
             LoadSettingFile();
             ProgramInit();
+            InitDebugLogUI();
         }
 
         private void LoadSettingFile()
         {
-            string[] lines = System.IO.File.ReadAllLines(@"Setting.csv");
+            string settingPath = System.IO.Path.GetFullPath(@"Setting.csv");
+            DebugLog.Info("Cấu hình", "Mở phần mềm " + Application.ExecutablePath + ", tài khoản Windows " + Environment.UserDomainName + "\\" + Environment.UserName + ", đọc " + settingPath);
+            string[] lines = System.IO.File.ReadAllLines(settingPath);
+            if (lines.Length < 16)
+            {
+                throw new System.IO.InvalidDataException("Setting.csv chỉ có " + lines.Length + "/16 dòng, dòng 16 phải là OnlyCarton,0 (" + settingPath + ")");
+            }
             if (lines.Length > 0)
             {
                 // 0-3: Database
@@ -179,6 +187,9 @@ namespace NutricareQRcode
                 {
                     onlyCarton = false;
                 }
+
+                DebugLog.Info("Cấu hình", "SQL " + strServer + " / " + strDatabase + ", máy in lon " + strPackPrinterPortName + ", máy in thùng " + strCartonPrinterPortName +
+                    ", camera lon " + (packCamEnabled ? "bật" : "tắt") + ", camera thùng " + (cartonCamEnabled ? "bật" : "tắt") + ", OnlyCarton " + (onlyCarton ? "1" : "0"));
             }
         }
 
@@ -193,6 +204,7 @@ namespace NutricareQRcode
             curQueueID = "0";
             lineVolume = "900";
             entryStatus = "6";
+            ReportBatchState();
         }
 
         private void ProgramInit()
@@ -226,9 +238,12 @@ namespace NutricareQRcode
                 printedPackcode = "http://nits.vn/" + SQLConnection.GetPrintedPackCode();
                 printedPackcodeID = SQLConnection.GetCurPackCodeID();
                 Console.WriteLine("Get first printed data");
+                ReportNextCode("Pack", printedPackcodeID);
+                ReportNextCode("Carton", printedcartonCodeID);
             }
-            catch
+            catch (Exception ex)
             {
+                DebugLog.Error("Mã code", "Không lấy được mã đầu tiên", ex);
                 MessageBox.Show("Hết mã code!");
             }
         }
@@ -252,7 +267,10 @@ namespace NutricareQRcode
                 byte[] clearCacheCommand = new byte[] { ESC, PRINTER_COMMAND_START, 0x37, 0x37, 0xDC, 0x0D, 0x0A };
                 printer.Write(clearCacheCommand, 0, clearCacheCommand.Length);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                DebugLog.Error("Máy in", "Không xóa được bộ đệm máy in " + printer.PortName, ex);
+            }
         }
         private void NewProtocol_PrintSingleField(SerialPort printer, string content)
         {
@@ -286,6 +304,7 @@ namespace NutricareQRcode
         {
             if (printer == null || !printer.IsOpen)
             {
+                DebugLog.Error("Máy in", "Không gửi được mã " + code + ": máy in chưa kết nối");
                 MessageBox.Show($"Máy in {printer.PortName} chưa kết nối!", "Lỗi Kết nối", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
@@ -299,9 +318,12 @@ namespace NutricareQRcode
                 NewProtocol_PrintSingleField(printer, hsd);
                 Thread.Sleep(50);
                 NewProtocol_PrintSingleField(printer, lotnum);
+                DeviceCheck.NoteSent(printer.PortName);
+                DebugLog.Info("Máy in", "Đã gửi " + printer.PortName + ": " + code + " | " + nsx + " | " + hsd + " | " + lotnum);
             }
             catch (Exception ex)
             {
+                DebugLog.Error("Máy in", "Lỗi gửi dữ liệu đến " + printer.PortName + " => " + DeviceCheck.PortHint(printer.PortName, ex), ex);
                 MessageBox.Show($"Lỗi gửi dữ liệu đến máy in {printer.PortName}: {ex.Message}");
             }
         }
@@ -315,15 +337,21 @@ namespace NutricareQRcode
                 printer.ReadTimeout = 1000;
 
                 printer.DataReceived += handler;
+                printer.ErrorReceived -= DeviceCheck.PortErrorReceived;
+                printer.ErrorReceived += DeviceCheck.PortErrorReceived;
 
                 if (!printer.IsOpen)
                 {
                     printer.Open();
+                    DeviceCheck.ResetStats(portName);
+                    if (printer == packPrinterPort) packPortOpened = true; else cartonPortOpened = true;
                     NewProtocol_ClearCache(printer);
+                    DebugLog.Info("Máy in", "Đã mở cổng " + portName + ", tốc độ " + baudRateStr);
                 }
             }
             catch (Exception ex)
             {
+                DebugLog.Error("Máy in", "Không mở được cổng " + portName + " => " + DeviceCheck.PortHint(portName, ex), ex);
                 MessageBox.Show($"Lỗi kết nối hoặc khởi tạo máy in {portName}: {ex.Message}", "Lỗi Serial Port", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -344,6 +372,8 @@ namespace NutricareQRcode
             int bytesToRead = sp.BytesToRead;
             byte[] buffer = new byte[bytesToRead];
             sp.Read(buffer, 0, bytesToRead);
+            DeviceCheck.NoteReceived(sp.PortName, bytesToRead);
+            if (bytesToRead > 0) DebugLog.Info("Máy in", "Nhận từ " + sp.PortName + ": " + BitConverter.ToString(buffer).Replace("-", " ") + " (tín hiệu in xong là 1B 4F 4B 35)");
 
             if (sp == packPrinterPort)
             {
@@ -416,7 +446,15 @@ namespace NutricareQRcode
 
         private void HandlePackPrintSuccess()
         {
-            if (duplicatefault) return;
+            packSignalCount++;
+            DeviceCheck.NoteSignal(packPrinterPort.PortName);
+            if (duplicatefault)
+            {
+                packSkippedCount++;
+                DebugLog.Warn("Pack", "Bỏ qua tín hiệu in xong vì đang kẹt lỗi trùng mã. Bấm Reset.");
+                return;
+            }
+            DebugLog.Info("Pack", "In xong mã " + printedPackcode);
             packCodeCount++;
             // 1. Aggregation (Chỉ xảy ra khi camera TẮT -> Simulation Mode)
             if (!packCamEnabled)
@@ -428,6 +466,15 @@ namespace NutricareQRcode
                     SimulatePackCamRead(printedPackcode);
                     //}
                 }
+                else
+                {
+                    packSkippedCount++;
+                    DebugLog.Warn("Pack", "Không ghi Packs vì mã đã có sẵn: " + printedPackcode + (checkBox1Code.Checked ? " (đang bật Chế độ 1 code)" : ""));
+                }
+            }
+            else
+            {
+                DebugLog.Info("Pack", "Camera đang bật nên chưa ghi Packs, chờ camera đọc mã.");
             }
 
             try
@@ -440,6 +487,7 @@ namespace NutricareQRcode
 
                 printedPackcode = "http://nits.vn/" + SQLConnection.GetPrintedPackCode();
                 printedPackcodeID = SQLConnection.GetCurPackCodeID();
+                ReportNextCode("Pack", printedPackcodeID);
 
                 // 3. Đẩy mã mới vào Buffer
                 TransferDataToPrinter(
@@ -450,15 +498,22 @@ namespace NutricareQRcode
                     textBoxLotNum.Text
                 );
             }
-            catch
+            catch (Exception ex)
             {
-                MessageBox.Show("Kiểm tra phần mềm tạo code in (Pack)! Hết mã code.");
+                DebugLog.Error("Pack", "Lỗi khi đánh dấu mã đã in hoặc lấy mã mới", ex);
+                MessageBox.Show("Kiểm tra phần mềm tạo code in (Pack)! Hết mã code.\n" + ex.Message);
             }
         }
 
         private void HandleCartonPrintSuccess()
         {
-            if (duplicatefaultCarton) return;
+            DeviceCheck.NoteSignal(cartonPrinterPort.PortName);
+            if (duplicatefaultCarton)
+            {
+                DebugLog.Warn("Carton", "Bỏ qua tín hiệu in xong vì đang kẹt lỗi trùng mã. Bấm Reset.");
+                return;
+            }
+            DebugLog.Info("Carton", "In xong mã " + printedCartonCode);
             cartonCodeCount++;
             // 1. Aggregation (Chỉ xảy ra khi camera TẮT -> Simulation Mode)
             if (!cartonCamEnabled)
@@ -469,7 +524,15 @@ namespace NutricareQRcode
                 {
                     SimulateCartonCamRead(printedCartonCode);
                 }
+                else
+                {
+                    DebugLog.Warn("Carton", "Không ghi Cartons vì mã đã có sẵn: " + printedCartonCode + (checkBox1Code.Checked ? " (đang bật Chế độ 1 code)" : ""));
+                }
                 //}
+            }
+            else
+            {
+                DebugLog.Info("Carton", "Camera đang bật nên chưa ghi Cartons, chờ camera đọc mã.");
             }
 
             try
@@ -482,6 +545,7 @@ namespace NutricareQRcode
 
                 printedCartonCode = "http://nits.vn/" + SQLConnection.GetPrintedCartonCode();
                 printedcartonCodeID = SQLConnection.GetCurCartonCodeID();
+                ReportNextCode("Carton", printedcartonCodeID);
 
                 // 3. Đẩy mã mới vào Buffer
                 TransferDataToPrinter(
@@ -493,9 +557,10 @@ namespace NutricareQRcode
                 );
                 // textBoxQRCodeTIJ.Text = printedCartonCode;
             }
-            catch
+            catch (Exception ex)
             {
-                MessageBox.Show("Hết mã code thùng!");
+                DebugLog.Error("Carton", "Lỗi khi đánh dấu mã đã in hoặc lấy mã mới", ex);
+                MessageBox.Show("Hết mã code thùng!\n" + ex.Message);
             }
         }
 
@@ -506,7 +571,8 @@ namespace NutricareQRcode
             this.Invoke(new Action(() =>
             {
                 PackCartonInfor();
-                SQLConnection.InsertPack(GetrDateTimeNow(), curFillingLine, curBatchID, curLocationID, curQueueID, curCommodityID, packCode, lineVolume, entryStatus);
+                int rows = SQLConnection.InsertPack(GetrDateTimeNow(), curFillingLine, curBatchID, curLocationID, curQueueID, curCommodityID, packCode, lineVolume, entryStatus);
+                ReportPackInsert(rows, packCode);
                 UpDateCheckedPackDisplay(1);
                 canNum++;
             }));
@@ -518,8 +584,8 @@ namespace NutricareQRcode
             {
                 carNum++;
                 PackCartonInfor();
-                SQLConnection.InsertCarton(GetrDateTimeNow(), entryStatus, curPackPerCarton, lineVolume, "1", cartonCode, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine);
-                SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(cartonCode), GetShortDateNow(), curBatchID);
+                ReportCartonInsert(SQLConnection.InsertCarton(GetrDateTimeNow(), entryStatus, curPackPerCarton, lineVolume, "1", cartonCode, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine), cartonCode);
+                ReportPacksIntoCarton(SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(cartonCode), GetShortDateNow(), curBatchID), cartonCode);
                 UpDateCheckedPackDisplay(2);
                 // textBoxCarton.Text = cartonCode;
             }));
@@ -546,6 +612,7 @@ namespace NutricareQRcode
             }
             catch (SocketException se)
             {
+                DebugLog.Error("Camera lon", "Không kết nối được " + strPackCamIP, se);
                 MessageBox.Show(se.Message);
             }
         }
@@ -561,10 +628,17 @@ namespace NutricareQRcode
                 cSocketPacketPackCam theSockID = (cSocketPacketPackCam)asyn.AsyncState;
                 int iRx = 0;
                 iRx = theSockID.thisSocket.EndReceive(asyn);
+                if (iRx == 0)
+                {
+                    // Camera chủ động đóng kết nối: dừng chờ, nếu không sẽ lặp vô hạn
+                    DebugLog.Error("Camera lon", "Camera đã ngắt kết nối => Camera khởi động lại hoặc có phần mềm khác chiếm kết nối. Bấm Disconnect rồi Connect.");
+                    return;
+                }
                 char[] chars = new char[iRx + 1];
                 System.Text.Decoder d = System.Text.Encoding.UTF8.GetDecoder();
                 int charLen = d.GetChars(theSockID.dataBuffer, 0, iRx, chars, 0);
                 System.String szData = new System.String(chars);
+                DebugLog.Info("Camera lon", "Nhận " + iRx + " byte: " + szData.TrimEnd('\0', '\r', '\n'));
 
                 if (szData != string.Empty && szData.Contains("http") && szData.Length > 5)
                 {
@@ -573,6 +647,7 @@ namespace NutricareQRcode
                     if (int.Parse(SQLConnection.CountPackCode(fullCode)) > 0)
                     {
                         duplicatefault = true;
+                        DebugLog.Error("Camera lon", "Mã bị trùng, dừng ghi cho đến khi bấm Reset: " + fullCode);
                         buttonReset.BackColor = Color.Red;
                         MessageBox.Show("Lỗi đọc code lon trùng nhau!");
                         return;
@@ -581,7 +656,8 @@ namespace NutricareQRcode
                     this.Invoke(new Action(() =>
                     {
                         PackCartonInfor();
-                        SQLConnection.InsertPack(GetrDateTimeNow(), curFillingLine, curBatchID, curLocationID, curQueueID, curCommodityID, fullCode, lineVolume, entryStatus);
+                        int rows = SQLConnection.InsertPack(GetrDateTimeNow(), curFillingLine, curBatchID, curLocationID, curQueueID, curCommodityID, fullCode, lineVolume, entryStatus);
+                        ReportPackInsert(rows, fullCode);
                         UpDateCheckedPackDisplay(1);
                         // textBoxPack.Text = fullCode;
                         canNum++;
@@ -593,8 +669,14 @@ namespace NutricareQRcode
                     waitForDataPackCam();
                 }
             }
+            catch (SocketException se)
+            {
+                DebugLog.Error("Camera lon", "Mất kết nối camera. Bấm Disconnect rồi Connect", se);
+                MessageBox.Show("Camera lon mất kết nối: " + se.Message);
+            }
             catch (ObjectDisposedException)
             {
+                DebugLog.Warn("Camera lon", "Kết nối camera đã đóng");
                 MessageBox.Show("OnDataReceived: Socket has been closed");
             }
         }
@@ -614,6 +696,7 @@ namespace NutricareQRcode
                 }
                 catch (SocketException se)
                 {
+                    DebugLog.Error("Camera lon", "Không chờ được dữ liệu camera", se);
                     MessageBox.Show(se.Message);
                 }
             }
@@ -646,6 +729,7 @@ namespace NutricareQRcode
             }
             catch (SocketException se)
             {
+                DebugLog.Error("Camera thùng", "Không kết nối được " + strCartonCamIP, se);
                 MessageBox.Show(se.Message);
             }
         }
@@ -661,10 +745,17 @@ namespace NutricareQRcode
                 cSocketPacketCartonCam theSockID = (cSocketPacketCartonCam)asyn.AsyncState;
                 int iRx = 0;
                 iRx = theSockID.thisSocket.EndReceive(asyn);
+                if (iRx == 0)
+                {
+                    // Camera chủ động đóng kết nối: dừng chờ, nếu không sẽ lặp vô hạn
+                    DebugLog.Error("Camera thùng", "Camera đã ngắt kết nối => Camera khởi động lại hoặc có phần mềm khác chiếm kết nối. Bấm Disconnect rồi Connect.");
+                    return;
+                }
                 char[] chars = new char[iRx + 1];
                 System.Text.Decoder d = System.Text.Encoding.UTF8.GetDecoder();
                 int charLen = d.GetChars(theSockID.dataBuffer, 0, iRx, chars, 0);
                 System.String szData = new System.String(chars);
+                DebugLog.Info("Camera thùng", "Nhận " + iRx + " byte: " + szData.TrimEnd('\0', '\r', '\n'));
                 if (szData.Length > 5 && !szData.Contains("Noread"))
                 {
 
@@ -673,6 +764,7 @@ namespace NutricareQRcode
                     if (int.Parse(SQLConnection.CountCartonCode(fullCode)) > 0)
                     {
                         duplicatefaultCarton = true;
+                        DebugLog.Error("Camera thùng", "Mã bị trùng, dừng ghi cho đến khi bấm Reset: " + fullCode);
                         // XÓA: StopPrintTIJ();
                         buttonReset.BackColor = Color.Red;
                         MessageBox.Show("Lỗi đọc code carton trùng nhau!");
@@ -684,8 +776,8 @@ namespace NutricareQRcode
                         carNum++;
                         // labelNumCarton.Text = (carNum).ToString();
                         PackCartonInfor();
-                        SQLConnection.InsertCarton(GetrDateTimeNow(), entryStatus, curPackPerCarton, lineVolume, "1", fullCode, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine);
-                        SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(fullCode), GetShortDateNow(), curBatchID);
+                        ReportCartonInsert(SQLConnection.InsertCarton(GetrDateTimeNow(), entryStatus, curPackPerCarton, lineVolume, "1", fullCode, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine), fullCode);
+                        ReportPacksIntoCarton(SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(fullCode), GetShortDateNow(), curBatchID), fullCode);
                         UpDateCheckedPackDisplay(2);
                         // textBoxCarton.Text = szData;
                     }));
@@ -696,8 +788,9 @@ namespace NutricareQRcode
                     {
                         string temp = GetrDateTimeNow() + "XXXXXX";
                         PackCartonInfor();
-                        SQLConnection.InsertCarton(GetrDateTimeNow(), "9", curPackPerCarton, lineVolume, "1", temp, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine);
-                        SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(temp), GetShortDateNow(), curBatchID);
+                        DebugLog.Warn("Camera thùng", "Không đọc được mã thùng, ghi mã tạm " + temp);
+                        ReportCartonInsert(SQLConnection.InsertCarton(GetrDateTimeNow(), "9", curPackPerCarton, lineVolume, "1", temp, "10350", curCommodityID, curLocationID, curBatchID, curFillingLine), temp);
+                        ReportPacksIntoCarton(SQLConnection.UPdateCartonRowOfPackTbl(curPackPerCarton, SQLConnection.GetCartonIDWithCode(temp), GetShortDateNow(), curBatchID), temp);
                         UpDateCheckedPackDisplay(2);
                         // textBoxCarton.Text = szData;
                     }));
@@ -708,8 +801,14 @@ namespace NutricareQRcode
                     waitForDataCartonCam();
                 }
             }
+            catch (SocketException se)
+            {
+                DebugLog.Error("Camera thùng", "Mất kết nối camera. Bấm Disconnect rồi Connect", se);
+                MessageBox.Show("Camera thùng mất kết nối: " + se.Message);
+            }
             catch (ObjectDisposedException)
             {
+                DebugLog.Warn("Camera thùng", "Kết nối camera đã đóng");
                 MessageBox.Show("OnDataReceived: Socket has been closed");
             }
         }
@@ -740,6 +839,7 @@ namespace NutricareQRcode
                 }
                 catch (SocketException se)
                 {
+                    DebugLog.Error("Camera thùng", "Không chờ được dữ liệu camera", se);
                     MessageBox.Show(se.Message);
                 }
             }
@@ -832,6 +932,8 @@ namespace NutricareQRcode
             if (packPrinterPort != null && packPrinterPort.IsOpen) packPrinterPort.Close();
             if (cartonPrinterPort != null && cartonPrinterPort.IsOpen) cartonPrinterPort.Close();
 
+            packPortOpened = false;
+            cartonPortOpened = false;
             StopClientCartonCam();
             StopClientPackCam();
 
@@ -1037,9 +1139,10 @@ namespace NutricareQRcode
                         int.Parse(printedcartonCodeID), 1, GetrDateTimeNow());
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Khi đóng app: NUỐT LỖI, KHÔNG SHOW MESSAGEBOX
+                // Khi đóng app: chỉ ghi log, KHÔNG SHOW MESSAGEBOX
+                DebugLog.Error("Phần mềm", "Lỗi khi đóng phần mềm", ex);
             }
         }
     }
